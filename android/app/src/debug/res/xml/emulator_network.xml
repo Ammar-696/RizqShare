@@ -1,0 +1,6 @@
+<network-security-config>
+    <!-- Firebase emulators run on the development computer. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain>10.0.2.2</domain>
+    </domain-config>
+</network-security-config>

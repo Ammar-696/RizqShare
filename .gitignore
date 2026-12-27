@@ -1,0 +1,13 @@
+.dart_tool/
+.flutter-plugins*
+build/
+.idea/
+*.iml
+android/local.properties
+google-services.json
+GoogleService-Info.plist
+functions/.env*
+node_modules/
+firebase-debug*.log
+.firebase/
+firestore-debug*.log

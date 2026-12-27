@@ -1,0 +1,109 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function self(id) { return signedIn() && request.auth.uid == id; }
+    function role(name) {
+      return signedIn() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == name;
+    }
+    function member() {
+      return signedIn() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['Member','Donor','Recipient'];
+    }
+    function text(value, max) {
+      return value is string && value.size() > 0 && value.size() <= max;
+    }
+    function changed(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+    match /users/{id} {
+      allow read: if self(id) || role('Admin');
+      allow create: if self(id)
+        && request.resource.data.keys().hasOnly(['name','role'])
+        && text(request.resource.data.name,100)
+        && request.resource.data.role in ['Member','Donor','Recipient'];
+      allow update: if (self(id) && changed(['name','phone','address'])
+        && text(request.resource.data.name,100)
+        && request.resource.data.phone is string && request.resource.data.phone.size() <= 100
+        && request.resource.data.address is string && request.resource.data.address.size() <= 100)
+        || (role('Admin') && resource.data.role in ['Member','Donor','Recipient']
+          && changed(['verified']) && request.resource.data.verified == true);
+    }
+    match /feedback/{id} {
+      allow create: if self(request.resource.data.author)
+        && request.resource.data.keys().hasOnly(['author','text'])
+        && text(request.resource.data.text,400);
+      allow read: if role('Admin');
+    }
+    function future(end) { return end is int && end > request.time.toMillis(); }
+    function validFood(f) {
+      return text(f.name,100) && text(f.description,400) && text(f.address,100)
+        && f.count is int && f.count > 0 && f.count <= 9999
+        && f.category in ['Meals','Bakery','Produce','Packaged']
+        && f.tags is list && f.tags.size() <= 5
+        && f.tags.hasOnly(['Halal','Vegetarian','Contains nuts','Contains dairy','Contains gluten'])
+        && f.lat is number && f.lat >= -90 && f.lat <= 90
+        && f.lng is number && f.lng >= -180 && f.lng <= 180
+        && future(f.end) && f.end <= request.time.toMillis() + 21900000
+        && (!('photo' in f) || (text(f.photo,400000) && f.photo.matches('[A-Za-z0-9+/]+=*')));
+    }
+    match /foods/{id} {
+      function pinAfter() {
+        return getAfter(/databases/$(database)/documents/pickupPins/$(id)).data;
+      }
+      allow read: if signedIn();
+      allow create: if member() && self(request.resource.data.owner)
+        && request.resource.data.keys().hasOnly(['id','owner','created','status','name','description','address','count','category','tags','lat','lng','end','photo'])
+        && request.resource.data.id == id && request.resource.data.created == request.time
+        && request.resource.data.status == 'Available' && validFood(request.resource.data);
+      allow update: if future(resource.data.end) && (
+        (resource.data.status == 'Available' && self(resource.data.owner)
+          && changed(['name','description','address','count','category','tags','lat','lng','end','photo'])
+          && validFood(request.resource.data))
+        || (resource.data.status == 'Available' && member() && !self(resource.data.owner)
+          && changed(['recipient','status','reservedAt']) && request.resource.data.status == 'Claimed'
+          && (request.resource.data.get('reservedAt', null) == request.time
+            || (role('Recipient') && !request.resource.data.keys().hasAny(['reservedAt'])))
+          && self(request.resource.data.recipient) && self(pinAfter().recipient))
+        || (resource.data.status == 'Claimed' && self(resource.data.recipient)
+          && changed(['recipient','status','reservedAt']) && request.resource.data.status == 'Available'
+          && !request.resource.data.keys().hasAny(['recipient','reservedAt'])
+          && !existsAfter(/databases/$(database)/documents/pickupPins/$(id)))
+        || (resource.data.status == 'Claimed' && self(resource.data.owner)
+          && changed(['status']) && request.resource.data.status == 'Completed'
+          && pinAfter().proof == pinAfter().pin));
+      allow delete: if role('Admin') || (self(resource.data.owner)
+        && resource.data.status != 'Completed'
+        && (resource.data.status == 'Available' || !future(resource.data.end)));
+    }
+    match /foods/{id}/contacts/{person} {
+      function meal() { return get(/databases/$(database)/documents/foods/$(id)).data; }
+      function participant() {
+        let f = meal();
+        return signedIn() && f.get('reservedAt', null) is timestamp && f.status == 'Claimed' && future(f.end)
+          && request.auth.uid in [f.owner,f.recipient] && person in [f.owner,f.recipient];
+      }
+      allow get: if participant() && (resource == null || resource.data.reservedAt == meal().reservedAt);
+      allow create,update: if participant() && self(person)
+        && request.resource.data.keys().hasOnly(['phone','reservedAt'])
+        && request.resource.data.reservedAt == meal().reservedAt
+        && request.resource.data.phone.matches('[+]?[0-9]{7,15}');
+    }
+    match /pickupPins/{id} {
+      allow delete: if self(before().recipient) && before().status == 'Claimed' && after().status == 'Available';
+      function before() { return get(/databases/$(database)/documents/foods/$(id)).data; }
+      function after() { return getAfter(/databases/$(database)/documents/foods/$(id)).data; }
+      allow get: if self(resource.data.recipient) && before().status == 'Claimed'
+        && future(before().end);
+      allow create: if self(request.resource.data.recipient)
+        && request.resource.data.keys().hasOnly(['recipient','pin'])
+        && request.resource.data.pin.matches('[0-9]{4}')
+        && before().status == 'Available' && after().status == 'Claimed'
+        && self(after().recipient);
+      allow update: if self(before().owner) && before().status == 'Claimed'
+        && after().status == 'Completed' && changed(['proof'])
+        && request.resource.data.proof == resource.data.pin
+        && request.resource.data.pin == resource.data.pin;
+    }
+  }
+}
+
